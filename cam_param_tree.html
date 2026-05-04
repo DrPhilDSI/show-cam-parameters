@@ -23,6 +23,37 @@
       font-family: ui-monospace, Menlo, Consolas, monospace;
       line-height: 1.35;
     }
+    #param-search-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+    #param-search-row label {
+      font-size: 11px;
+      color: #555;
+      white-space: nowrap;
+    }
+    #param-search {
+      flex: 1;
+      min-width: 140px;
+      font-size: 12px;
+      padding: 5px 8px;
+      border: 1px solid #bbb;
+      border-radius: 4px;
+    }
+    #param-search:focus {
+      outline: none;
+      border-color: #0b4f6c;
+      box-shadow: 0 0 0 2px rgba(11, 79, 108, 0.15);
+    }
+    .search-hint {
+      font-size: 10px;
+      color: #78909c;
+      margin: 0 0 6px 0;
+      min-height: 1.1em;
+    }
     #tree-wrap {
       max-height: 420px;
       overflow: auto;
@@ -30,6 +61,11 @@
       border-radius: 4px;
       background: #fff;
       padding: 4px 6px;
+    }
+    .leaf.search-hidden,
+    details.tab.search-hidden,
+    details.group.search-hidden {
+      display: none !important;
     }
     details.tab { margin: 3px 0; }
     details.tab > summary {
@@ -149,6 +185,17 @@
 <body>
   <div id="summary">Select a CAM operation in the dialog.</div>
   <div id="export-status" class="export-status" aria-live="polite"></div>
+  <div id="param-search-row">
+    <label for="param-search">Search</label>
+    <input
+      type="search"
+      id="param-search"
+      placeholder="Name, title, expression, value… (space = all words)"
+      autocomplete="off"
+      spellcheck="false"
+    />
+  </div>
+  <div id="search-hint" class="search-hint" aria-live="polite"></div>
   <div id="tree-wrap"></div>
   <script>
     function esc(s) {
@@ -214,6 +261,107 @@
           );
         });
     }
+
+    function leafSearchHaystackEncoded(item) {
+      var parts = [
+        item.title,
+        item.name,
+        item.expression,
+        item.valueText,
+        item.error,
+        item.warning,
+        item.parameterIndex !== undefined && item.parameterIndex !== null
+          ? 'item(' + item.parameterIndex + ')'
+          : '',
+      ];
+      var blob = parts
+        .map(function (x) {
+          return String(x == null ? '' : x);
+        })
+        .join('\n');
+      return encodeURIComponent(blob);
+    }
+
+    function applyParameterSearch() {
+      var wrap = document.getElementById('tree-wrap');
+      var input = document.getElementById('param-search');
+      var hint = document.getElementById('search-hint');
+      if (!wrap || !input) return;
+      var q = (input.value || '').trim().toLowerCase();
+      var words = q ? q.split(/\s+/).filter(Boolean) : [];
+      var leaves = wrap.querySelectorAll('.leaf');
+      if (!leaves.length) {
+        if (hint) hint.textContent = '';
+        return;
+      }
+      var i;
+      var w;
+      for (i = 0; i < leaves.length; i++) {
+        var leaf = leaves[i];
+        var enc = leaf.getAttribute('data-search-haystack') || '';
+        var hay = '';
+        try {
+          hay = decodeURIComponent(enc).toLowerCase();
+        } catch (e1) {
+          hay = '';
+        }
+        var ok = !words.length;
+        if (!ok) {
+          ok = true;
+          for (w = 0; w < words.length; w++) {
+            if (hay.indexOf(words[w]) === -1) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        leaf.classList.toggle('search-hidden', !ok);
+      }
+      var groups = wrap.querySelectorAll('details.group');
+      for (i = 0; i < groups.length; i++) {
+        var grp = groups[i];
+        var visible = grp.querySelector('.leaf:not(.search-hidden)');
+        grp.classList.toggle('search-hidden', !visible);
+      }
+      var tabs = wrap.querySelectorAll('details.tab');
+      for (i = 0; i < tabs.length; i++) {
+        var tab = tabs[i];
+        var visibleTab = tab.querySelector('details.group:not(.search-hidden)');
+        tab.classList.toggle('search-hidden', !visibleTab);
+      }
+      if (words.length) {
+        for (i = 0; i < tabs.length; i++) {
+          if (!tabs[i].classList.contains('search-hidden')) tabs[i].open = true;
+        }
+        for (i = 0; i < groups.length; i++) {
+          if (!groups[i].classList.contains('search-hidden')) groups[i].open = true;
+        }
+      }
+      if (hint) {
+        if (!words.length) {
+          hint.textContent = '';
+        } else {
+          var vis = 0;
+          for (i = 0; i < leaves.length; i++) {
+            if (!leaves[i].classList.contains('search-hidden')) vis++;
+          }
+          hint.textContent =
+            vis === 0
+              ? 'No parameters match.'
+              : 'Showing ' + vis + ' of ' + leaves.length + ' parameters';
+        }
+      }
+    }
+
+    (function attachSearchFilter() {
+      var si = document.getElementById('param-search');
+      if (!si) return;
+      var t;
+      si.addEventListener('input', function () {
+        clearTimeout(t);
+        t = setTimeout(applyParameterSearch, 120);
+      });
+    })();
 
     document.getElementById('tree-wrap').addEventListener('click', function (ev) {
       var btn = ev.target.closest ? ev.target.closest('.btn-export') : null;
@@ -355,8 +503,9 @@
           '">Export JSON for LLM…</button>' +
           '</div>';
       }
+      var searchEnc = leafSearchHaystackEncoded(item);
       return (
-        '<div class="leaf">' +
+        '<div class="leaf" data-search-haystack="' + esc(searchEnc) + '">' +
           '<div class="title">' + esc(item.title) + dep + '</div>' +
           idx +
           exportBtn +
@@ -376,6 +525,10 @@
       if (!data || (!data.tabs && !data.groups)) {
         summary.textContent = 'Select a CAM operation in the dialog.';
         setExportStatus('', '');
+        var ps = document.getElementById('param-search');
+        if (ps) ps.value = '';
+        var sh = document.getElementById('search-hint');
+        if (sh) sh.textContent = '';
         wrap.innerHTML = '<p style="margin:8px;color:#666;">No operation selected.</p>';
         return 'OK';
       }
@@ -432,6 +585,7 @@
         html += '</details>';
       }
       wrap.innerHTML = html || '<p style="margin:8px;color:#666;">No parameters.</p>';
+      applyParameterSearch();
       return 'OK';
     }
 
