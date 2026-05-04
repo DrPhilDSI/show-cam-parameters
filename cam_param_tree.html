@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>CAM parameters</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 12px;
+      margin: 0;
+      padding: 6px;
+      background: #fafafa;
+      color: #222;
+    }
+    #summary { margin-bottom: 8px; font-weight: 600; color: #333; }
+    #summary .op-line { font-weight: 600; }
+    #summary .api-context {
+      margin-top: 4px;
+      font-weight: 400;
+      font-size: 10px;
+      color: #607d8b;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      line-height: 1.35;
+    }
+    #tree-wrap {
+      max-height: 420px;
+      overflow: auto;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      background: #fff;
+      padding: 4px 6px;
+    }
+    details.tab { margin: 3px 0; }
+    details.tab > summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: #0b4f6c;
+      user-select: none;
+    }
+    details.group { margin: 2px 0 2px 10px; }
+    details.group > summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: #1e6b5c;
+      user-select: none;
+    }
+    .leaf {
+      border-left: 2px solid #ddd;
+      margin: 4px 0 4px 6px;
+      padding: 4px 6px 6px 8px;
+      background: #f7f7f7;
+      border-radius: 2px;
+    }
+    .leaf .title { font-weight: 600; }
+    .meta { color: #555; font-size: 11px; margin-top: 2px; }
+    .name { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .expr { font-family: ui-monospace, Menlo, Consolas, monospace; color: #0b4f6c; word-break: break-all; }
+    .val { font-family: ui-monospace, Menlo, Consolas, monospace; color: #333; word-break: break-all; }
+    .deprecated { color: #a60; font-weight: 600; }
+    .err { color: #b00020; font-size: 11px; }
+    details.geo-root { margin-top: 6px; border-top: 1px dashed #ccc; padding-top: 4px; }
+    details.geo-root > summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: #433;
+      user-select: none;
+      font-size: 11px;
+    }
+    details.geo-sub { margin: 3px 0 3px 6px; }
+    details.geo-sub > summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: #444;
+      user-select: none;
+      font-size: 11px;
+    }
+    .geo-sub-body { margin: 2px 0 4px 8px; padding-left: 6px; border-left: 1px solid #e8e8e8; }
+    .geo-row {
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 10px;
+      margin: 2px 0 2px 8px;
+      color: #333;
+      word-break: break-all;
+    }
+    .geo-l { color: #666; margin-right: 6px; }
+    .api-chip, .api-trace {
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 9px;
+      color: #607d8b;
+    }
+    .api-chip.dim { color: #90a4ae; }
+    .geo-api-line { margin-bottom: 2px; }
+    .geo-api-line .api-chip { margin-right: 6px; }
+    .api-trace {
+      margin: 2px 0 4px 10px;
+      padding: 2px 4px;
+      background: #f0f4f6;
+      border-radius: 2px;
+      word-break: break-all;
+    }
+    details.api-ref { margin-top: 6px; border-top: 1px dashed #ddd; padding-top: 4px; }
+    details.api-ref > summary {
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: #455a64;
+      user-select: none;
+    }
+    .api-ref-body {
+      margin: 4px 0 2px 6px;
+      padding-left: 6px;
+      border-left: 2px solid #cfd8dc;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 10px;
+      color: #37474f;
+    }
+    .api-ref-body .api-subhdr {
+      margin-top: 6px;
+      margin-bottom: 2px;
+      font-weight: 700;
+      color: #0b4f6c;
+      font-size: 10px;
+    }
+    .api-ref-body .api-row { margin: 2px 0; word-break: break-all; }
+    .api-ref-body .api-k { color: #78909c; margin-right: 6px; }
+    .meta.idx { font-size: 10px; color: #78909c; }
+  </style>
+</head>
+<body>
+  <div id="summary">Select a CAM operation in the dialog.</div>
+  <div id="tree-wrap"></div>
+  <script>
+    function esc(s) {
+      if (s === null || s === undefined) return '';
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function geoApiLine(node) {
+      var parts = '';
+      if (node.api) {
+        parts += '<span class="api-chip">' + esc(node.api) + '</span>';
+      }
+      if (node.coordApi) {
+        parts += '<span class="api-chip dim">' + esc(node.coordApi) + '</span>';
+      }
+      return parts ? '<div class="geo-api-line">' + parts + '</div>' : '';
+    }
+
+    function renderDetailNode(node) {
+      if (!node || !node.kind) return '';
+      if (node.kind === 'group') {
+        var inner = '';
+        var kids = node.children || [];
+        for (var k = 0; k < kids.length; k++) {
+          inner += renderDetailNode(kids[k]);
+        }
+        var trace = node.api ? '<div class="api-trace">' + esc(node.api) + '</div>' : '';
+        return (
+          '<details class="geo-sub"><summary>' + esc(node.title || '') + '</summary>' +
+          trace +
+          '<div class="geo-sub-body">' + inner + '</div></details>'
+        );
+      }
+      if (node.kind === 'point') {
+        return (
+          geoApiLine(node) +
+          '<div class="geo-row"><span class="geo-l">' + esc(node.label) + '</span> Point3D (' +
+          esc(node.x) + ', ' + esc(node.y) + ', ' + esc(node.z) + ')</div>'
+        );
+      }
+      if (node.kind === 'vector') {
+        return (
+          geoApiLine(node) +
+          '<div class="geo-row"><span class="geo-l">' + esc(node.label) + '</span> Vector3D (' +
+          esc(node.x) + ', ' + esc(node.y) + ', ' + esc(node.z) + ')</div>'
+        );
+      }
+      if (node.kind === 'scalar') {
+        return (
+          geoApiLine(node) +
+          '<div class="geo-row"><span class="geo-l">' + esc(node.label) + '</span> ' +
+          esc(node.value) + '</div>'
+        );
+      }
+      if (node.kind === 'text') {
+        return geoApiLine(node) + '<div class="geo-row">' + esc(node.text) + '</div>';
+      }
+      return '';
+    }
+
+    function renderGeometryDetail(nodes, valueMemberHint) {
+      if (!nodes || !nodes.length) return '';
+      var inner = '';
+      for (var g = 0; g < nodes.length; g++) {
+        inner += renderDetailNode(nodes[g]);
+      }
+      var sum = 'Evaluated geometry';
+      if (valueMemberHint) {
+        sum += ' · ' + valueMemberHint;
+      }
+      return (
+        '<details class="geo-root"><summary>' + esc(sum) + '</summary>' +
+        '<div class="geo-sub-body">' + inner + '</div></details>'
+      );
+    }
+
+    function renderParameterApi(api) {
+      if (!api) return '';
+      var rows = '';
+      var w;
+      if (api.walk && api.walk.length) {
+        rows += '<div class="api-subhdr">Access path</div>';
+        for (w = 0; w < api.walk.length; w++) {
+          rows += '<div class="api-row">' + esc(api.walk[w]) + '</div>';
+        }
+      }
+      var cp = api.CAMParameter;
+      if (cp) {
+        rows += '<div class="api-subhdr">CAMParameter</div>';
+        var keys = Object.keys(cp).sort();
+        for (w = 0; w < keys.length; w++) {
+          var ky = keys[w];
+          rows +=
+            '<div class="api-row"><span class="api-k">' + esc(ky) + '</span>' + esc(cp[ky]) + '</div>';
+        }
+      }
+      if (api.parameterValueType || api.parameterValueMember) {
+        rows += '<div class="api-subhdr">ParameterValue (this row)</div>';
+        if (api.parameterValueType) {
+          rows += '<div class="api-row">' + esc(api.parameterValueType) + '</div>';
+        }
+        if (api.parameterValueMember) {
+          rows += '<div class="api-row">' + esc(api.parameterValueMember) + '</div>';
+        }
+      }
+      if (api.note) {
+        rows += '<div class="api-row">' + esc(api.note) + '</div>';
+      }
+      if (!rows) return '';
+      return (
+        '<details class="api-ref"><summary>API reference</summary>' +
+        '<div class="api-ref-body">' + rows + '</div></details>'
+      );
+    }
+
+    function renderLeaf(item) {
+      var dep = item.deprecated ? '<span class="deprecated"> [deprecated]</span>' : '';
+      var err = item.error ? '<div class="err">' + esc(item.error) + '</div>' : '';
+      var warn = item.warning ? '<div class="err">' + esc(item.warning) + '</div>' : '';
+      var idx =
+        item.parameterIndex !== undefined && item.parameterIndex !== null
+          ? '<div class="meta idx">CAMParameters.item(' + esc(item.parameterIndex) + ')</div>'
+          : '';
+      var geoHint = item.api ? item.api.parameterValueMember : '';
+      var geo = renderGeometryDetail(item.geometryDetail, geoHint);
+      var apiBlock = renderParameterApi(item.api);
+      return (
+        '<div class="leaf">' +
+          '<div class="title">' + esc(item.title) + dep + '</div>' +
+          idx +
+          '<div class="meta name">name: ' + esc(item.name) + '</div>' +
+          '<div class="meta">expression: <span class="expr">' + esc(item.expression) + '</span></div>' +
+          '<div class="meta">value: <span class="val">' + esc(item.valueText) + '</span></div>' +
+          geo +
+          apiBlock +
+          err + warn +
+        '</div>'
+      );
+    }
+
+    function renderTree(data) {
+      var summary = document.getElementById('summary');
+      var wrap = document.getElementById('tree-wrap');
+      if (!data || (!data.tabs && !data.groups)) {
+        summary.textContent = 'Select a CAM operation in the dialog.';
+        wrap.innerHTML = '<p style="margin:8px;color:#666;">No operation selected.</p>';
+        return 'OK';
+      }
+      var ctx = data.apiContext;
+      var ctxHtml = '';
+      if (ctx) {
+        ctxHtml =
+          '<div class="api-context">' +
+          esc(ctx.operationClass) +
+          '<br />' +
+          esc(ctx.operationName) +
+          '<br />' +
+          esc(ctx.operationStrategy) +
+          '<br />' +
+          esc(ctx.parametersCollection) +
+          '<br />' +
+          esc(ctx.parameterAccess) +
+          '</div>';
+      }
+      summary.innerHTML =
+        '<div class="op-line">' +
+        esc(data.operationName || '(unnamed)') +
+        ' — strategy: ' +
+        esc(data.strategy || '?') +
+        '</div>' +
+        ctxHtml;
+      var html = '';
+      var tabs = data.tabs ? data.tabs.slice() : [{ id: 'Parameters', groups: data.groups || [] }];
+      tabs.sort(function (a, b) {
+        return (a.id || '').localeCompare(b.id || '');
+      });
+      for (var t = 0; t < tabs.length; t++) {
+        var tab = tabs[t];
+        var groups = (tab.groups || []).slice().sort(function (a, b) {
+          return (a.id || '').localeCompare(b.id || '');
+        });
+        var tabCount = 0;
+        for (var gc = 0; gc < groups.length; gc++) {
+          tabCount += (groups[gc].items || []).length;
+        }
+        html += '<details class="tab"><summary>' + esc(tab.id) + ' (' + tabCount + ')</summary>';
+        for (var g = 0; g < groups.length; g++) {
+          var grp = groups[g];
+          var items = (grp.items || []).slice().sort(function (a, b) {
+            return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
+          });
+          html += '<details class="group"><summary>' + esc(grp.id) + ' (' + items.length + ')</summary>';
+          for (var i = 0; i < items.length; i++) {
+            html += renderLeaf(items[i]);
+          }
+          html += '</details>';
+        }
+        html += '</details>';
+      }
+      wrap.innerHTML = html || '<p style="margin:8px;color:#666;">No parameters.</p>';
+      return 'OK';
+    }
+
+    window.fusionJavaScriptHandler = {
+      handle: function (action, data) {
+        try {
+          if (action === 'parameters') {
+            var payload = data ? JSON.parse(data) : {};
+            return renderTree(payload);
+          }
+          if (action === 'clear') {
+            renderTree(null);
+            return 'OK';
+          }
+        } catch (e) {
+          console.log(e);
+          document.getElementById('tree-wrap').innerHTML =
+            '<p class="err" style="margin:8px;">Parse/render error: ' + esc(e.message) + '</p>';
+          return 'FAILED';
+        }
+        return 'OK';
+      }
+    };
+  </script>
+</body>
+</html>
