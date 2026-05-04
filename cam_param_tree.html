@@ -125,10 +125,30 @@
     .api-ref-body .api-row { margin: 2px 0; word-break: break-all; }
     .api-ref-body .api-k { color: #78909c; margin-right: 6px; }
     .meta.idx { font-size: 10px; color: #78909c; }
+    .export-status {
+      min-height: 1.2em;
+      font-size: 10px;
+      margin: 0 0 6px 0;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      word-break: break-all;
+      color: #555;
+    }
+    .leaf-actions { margin-top: 6px; }
+    .btn-export {
+      font-size: 11px;
+      padding: 3px 8px;
+      cursor: pointer;
+      border: 1px solid #90a4ae;
+      border-radius: 3px;
+      background: #eceff1;
+      color: #263238;
+    }
+    .btn-export:hover { background: #cfd8dc; }
   </style>
 </head>
 <body>
   <div id="summary">Select a CAM operation in the dialog.</div>
+  <div id="export-status" class="export-status" aria-live="polite"></div>
   <div id="tree-wrap"></div>
   <script>
     function esc(s) {
@@ -139,6 +159,73 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     }
+
+    function setExportStatus(message, tone) {
+      var el = document.getElementById('export-status');
+      if (!el) return;
+      el.textContent = message || '';
+      if (!message) {
+        el.style.color = '';
+        return;
+      }
+      if (tone === 'error') el.style.color = '#b00020';
+      else if (tone === 'ok') el.style.color = '#1b5e20';
+      else if (tone === 'muted') el.style.color = '#78909c';
+      else el.style.color = '#555';
+    }
+
+    function parseFusionReturn(raw) {
+      if (raw === undefined || raw === null || raw === '') return {};
+      if (typeof raw === 'object') return raw;
+      try {
+        return JSON.parse(String(raw));
+      } catch (e2) {
+        return { ok: false, error: 'Unexpected fusion response: ' + String(raw) };
+      }
+    }
+
+    function fusionSend(action, payloadObj) {
+      var dataStr = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
+      if (typeof adsk === 'undefined' || !adsk.fusionSendData) {
+        return Promise.reject(new Error('adsk.fusionSendData is not available in this browser'));
+      }
+      var ret = adsk.fusionSendData(action, dataStr);
+      if (ret && typeof ret.then === 'function') return ret;
+      return Promise.resolve(ret);
+    }
+
+    function exportParameterForLLM(parameterIndex) {
+      setExportStatus('Saving…', 'muted');
+      fusionSend('exportParameter', { parameterIndex: parameterIndex })
+        .then(function (raw) {
+          var r = parseFusionReturn(raw);
+          if (r.ok && r.path) {
+            setExportStatus('Saved: ' + r.path, 'ok');
+          } else if (r.cancelled) {
+            setExportStatus('Save cancelled.', 'muted');
+          } else {
+            setExportStatus('Export failed: ' + (r.error || JSON.stringify(r)), 'error');
+          }
+        })
+        .catch(function (err) {
+          setExportStatus(
+            'Export failed: ' + (err && err.message ? err.message : String(err)),
+            'error'
+          );
+        });
+    }
+
+    document.getElementById('tree-wrap').addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('.btn-export') : null;
+      if (!btn && ev.target.classList && ev.target.classList.contains('btn-export')) {
+        btn = ev.target;
+      }
+      if (!btn) return;
+      ev.preventDefault();
+      var idx = parseInt(btn.getAttribute('data-param-idx'), 10);
+      if (isNaN(idx)) return;
+      exportParameterForLLM(idx);
+    });
 
     function geoApiLine(node) {
       var parts = '';
@@ -259,10 +346,20 @@
       var geoHint = item.api ? item.api.parameterValueMember : '';
       var geo = renderGeometryDetail(item.geometryDetail, geoHint);
       var apiBlock = renderParameterApi(item.api);
+      var exportBtn = '';
+      if (item.parameterIndex !== undefined && item.parameterIndex !== null) {
+        exportBtn =
+          '<div class="leaf-actions">' +
+          '<button type="button" class="btn-export" data-param-idx="' +
+          esc(String(item.parameterIndex)) +
+          '">Export JSON for LLM…</button>' +
+          '</div>';
+      }
       return (
         '<div class="leaf">' +
           '<div class="title">' + esc(item.title) + dep + '</div>' +
           idx +
+          exportBtn +
           '<div class="meta name">name: ' + esc(item.name) + '</div>' +
           '<div class="meta">expression: <span class="expr">' + esc(item.expression) + '</span></div>' +
           '<div class="meta">value: <span class="val">' + esc(item.valueText) + '</span></div>' +
@@ -278,9 +375,11 @@
       var wrap = document.getElementById('tree-wrap');
       if (!data || (!data.tabs && !data.groups)) {
         summary.textContent = 'Select a CAM operation in the dialog.';
+        setExportStatus('', '');
         wrap.innerHTML = '<p style="margin:8px;color:#666;">No operation selected.</p>';
         return 'OK';
       }
+      setExportStatus('', '');
       var ctx = data.apiContext;
       var ctxHtml = '';
       if (ctx) {
@@ -344,6 +443,7 @@
             return renderTree(payload);
           }
           if (action === 'clear') {
+            setExportStatus('', '');
             renderTree(null);
             return 'OK';
           }

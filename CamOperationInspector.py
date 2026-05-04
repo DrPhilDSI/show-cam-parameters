@@ -7,7 +7,9 @@ import adsk.core
 import adsk.fusion
 import json
 import os
+import re
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
 CMD_ID = "CamOperationInspectorCommand"
@@ -36,6 +38,9 @@ _API_VEC_XYZ = "adsk.core.Vector3D.x | .y | .z"
 app = adsk.core.Application.cast(None)
 ui = adsk.core.UserInterface.cast(None)
 handlers = []
+
+# Last payload sent to the embedded browser (used when exporting a parameter from HTML).
+_browser_snapshot: dict = {"payload": None}
 
 
 def _file_url(path: str) -> str:
@@ -358,10 +363,74 @@ def _detail_topology_entity(ent, title_prefix: str) -> dict:
             api="adsk.fusion.BRepVertex.geometry → adsk.core.Point3D",
         )
 
+    sk_pt = fu.SketchPoint.cast(ent)
+    if sk_pt:
+        kids = []
+        try:
+            parent = sk_pt.parentSketch
+            if parent:
+                nm = (parent.name or "").strip() or "(unnamed)"
+                kids.append(_n_scalar("parentSketch.name", nm, api="adsk.fusion.Sketch.name"))
+        except Exception:
+            pass
+        try:
+            kids.append(
+                _n_point(
+                    "geometry (sketch space)",
+                    sk_pt.geometry,
+                    api="adsk.fusion.SketchPoint.geometry",
+                )
+            )
+        except Exception as exc:
+            kids.append(
+                _n_text(
+                    f"geometry (sketch space): (error: {exc})",
+                    api="adsk.fusion.SketchPoint.geometry",
+                )
+            )
+        try:
+            kids.append(
+                _n_point(
+                    "worldGeometry",
+                    sk_pt.worldGeometry,
+                    api="adsk.fusion.SketchPoint.worldGeometry",
+                )
+            )
+        except Exception as exc:
+            kids.append(
+                _n_text(
+                    f"worldGeometry: (error: {exc})",
+                    api="adsk.fusion.SketchPoint.worldGeometry",
+                )
+            )
+        try:
+            kids.append(
+                _n_scalar(
+                    "isReference",
+                    bool(sk_pt.isReference),
+                    api="adsk.fusion.SketchEntity.isReference",
+                )
+            )
+            kids.append(
+                _n_scalar(
+                    "isFixed",
+                    bool(sk_pt.isFixed),
+                    api="adsk.fusion.SketchEntity.isFixed",
+                )
+            )
+        except Exception:
+            pass
+
+        return _n_group(
+            f"{title_prefix} SketchPoint",
+            kids,
+            api="adsk.fusion.SketchPoint — geometry / worldGeometry / SketchEntity.parentSketch",
+        )
+
     return _n_group(
         f"{title_prefix} {ot}",
-        [_n_text("Not a BRepFace / BRepEdge / BRepVertex (no evaluated surface or curve)")],
-        api="adsk.fusion.BRepFace | BRepEdge | BRepVertex.cast(entity)",
+        [_n_text("Not a BRepFace / BRepEdge / BRepVertex / SketchPoint (no evaluated geometry here)")],
+        api="adsk.fusion.BRepFace | BRepEdge | BRepVertex | SketchPoint.cast(entity)",
     )
 
 
@@ -656,9 +725,15 @@ def _serialize_operation(operation: adsk.cam.Operation) -> dict:
             }
         )
 
+    try:
+        op_id = int(operation.operationId)
+    except Exception:
+        op_id = None
+
     return {
         "operationName": operation.name,
         "strategy": operation.strategy,
+        "operationId": op_id,
         "tabs": tabs,
         "groups": groups,
         "apiContext": {
@@ -669,6 +744,101 @@ def _serialize_operation(operation: adsk.cam.Operation) -> dict:
             "parameterAccess": "CAMParameters.item(index) / CAMParameters.itemByName(internalName)",
         },
     }
+
+
+def _safe_filename_segment(name: str) -> str:
+    s = (name or "").strip()
+    s = re.sub(r'[\\/:*?"<>|]+', "_", s)
+    s = re.sub(r"\s+", "_", s).strip("._")
+    return (s[:96] if s else "") or "cam_parameter"
+
+
+def _find_parameter_item_by_index(payload: dict, parameter_index: int):
+    if not payload:
+        return None
+    try:
+        idx = int(parameter_index)
+    except Exception:
+        return None
+    for grp in payload.get("groups") or []:
+        for it in grp.get("items") or []:
+            try:
+                if int(it.get("parameterIndex", -1)) == idx:
+                    return it
+            except Exception:
+                continue
+    return None
+
+
+def _build_llm_parameter_export(payload: dict, parameter_item: dict) -> dict:
+    """Single-parameter JSON bundle for external tools (e.g. LLM) with API traces."""
+    doc = app.activeDocument if app else None
+    doc_name = None
+    try:
+        doc_name = doc.name if doc else None
+    except Exception:
+        doc_name = None
+
+    param_copy = json.loads(json.dumps(parameter_item))
+
+    return {
+        "schema": "fusion.cam.cam_operation_inspector.parameter_export.v1",
+        "exportedAtUtc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "purpose": (
+            "Fusion CAM parameter snapshot with evaluated value, geometryDetail subtree, "
+            "and Fusion scripting API paths (adsk.cam / adsk.fusion / adsk.core)."
+        ),
+        "document": {"name": doc_name},
+        "operation": {
+            "operationId": payload.get("operationId"),
+            "name": payload.get("operationName"),
+            "strategy": payload.get("strategy"),
+        },
+        "apiContext": payload.get("apiContext"),
+        "parameter": param_copy,
+    }
+
+
+def _export_parameter_json_file(parameter_index) -> dict:
+    """Prompt for save path and write LLM-oriented JSON; returns a small status dict for JS."""
+    try:
+        idx = int(parameter_index)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Missing or invalid parameterIndex."}
+
+    payload = _browser_snapshot.get("payload")
+    if not payload:
+        return {"ok": False, "error": "No parameter data loaded. Select a CAM operation first."}
+
+    item = _find_parameter_item_by_index(payload, idx)
+    if not item:
+        return {"ok": False, "error": f"No parameter with CAMParameters.item({idx}) in the current snapshot."}
+
+    export_obj = _build_llm_parameter_export(payload, item)
+
+    if not ui:
+        return {"ok": False, "error": "User interface is not available."}
+
+    try:
+        dlg = ui.createFileDialog()
+        dlg.title = "Export CAM parameter as JSON"
+        dlg.filter = "JSON (*.json);;All files (*.*)"
+        dlg.filterIndex = 0
+        internal = _safe_filename_segment(item.get("name") or "parameter")
+        dlg.initialFilename = f"{internal}_cam_parameter.json"
+        if dlg.showSave() != adsk.core.DialogResults.DialogOK:
+            return {"ok": False, "cancelled": True}
+        path = (dlg.filename or "").strip()
+        if not path:
+            return {"ok": False, "error": "No file path returned from the save dialog."}
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(export_obj, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        return {"ok": True, "path": path}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _panel_cam_scripts():
@@ -696,6 +866,7 @@ def _refresh_param_browser(inputs: adsk.core.CommandInputs):
     if not browser or not sel_in:
         return
     if sel_in.selectionCount == 0:
+        _browser_snapshot["payload"] = None
         if summary:
             summary.value = ""
         browser.sendInfoToHTML("clear", "{}")
@@ -703,12 +874,14 @@ def _refresh_param_browser(inputs: adsk.core.CommandInputs):
     try:
         ent = sel_in.selection(0).entity
     except Exception:
+        _browser_snapshot["payload"] = None
         if summary:
             summary.value = ""
         browser.sendInfoToHTML("clear", "{}")
         return
     op = adsk.cam.Operation.cast(ent)
     if not op:
+        _browser_snapshot["payload"] = None
         if summary:
             summary.value = "Not a toolpath operation (select an operation, not a setup or folder)."
         browser.sendInfoToHTML("clear", "{}")
@@ -716,6 +889,7 @@ def _refresh_param_browser(inputs: adsk.core.CommandInputs):
     if summary:
         summary.value = f"{op.name}  |  {op.strategy}"
     payload = _serialize_operation(op)
+    _browser_snapshot["payload"] = payload
     browser.sendInfoToHTML("parameters", json.dumps(payload))
 
 
@@ -791,8 +965,20 @@ class HTMLEventHandler(adsk.core.HTMLEventHandler):
     def notify(self, args):
         try:
             html_args = adsk.core.HTMLEventArgs.cast(args)
-            if html_args.browserCommandInput and html_args.browserCommandInput.id == BROWSER_INPUT_ID:
-                html_args.returnData = "OK"
+            if not html_args.browserCommandInput or html_args.browserCommandInput.id != BROWSER_INPUT_ID:
+                return
+
+            act = (html_args.action or "").strip()
+            if act == "exportParameter":
+                try:
+                    body = json.loads(html_args.data or "{}")
+                    status = _export_parameter_json_file(body.get("parameterIndex"))
+                except Exception as exc:
+                    status = {"ok": False, "error": str(exc)}
+                html_args.returnData = json.dumps(status)
+                return
+
+            html_args.returnData = "OK"
         except Exception:
             pass
 
